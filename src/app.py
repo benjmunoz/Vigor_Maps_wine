@@ -25,8 +25,14 @@ warnings.filterwarnings("ignore")
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data.stac_loader import search_sentinel2_scenes, load_sentinel2_bands, load_sentinel2_visual
-from src.processing.indices import compute_vegetation_index, summarize_index
-from src.processing.clustering import apply_kmeans_clustering, calculate_zonal_surface
+from src.processing.indices import compute_vegetation_index
+from src.processing.clustering import (
+    ZONE_THRESHOLDS,
+    calculate_zonal_surface,
+    classify_index_zones,
+    polygon_area_hectares,
+    zonal_areas_from_map,
+)
 from src.processing.visualization import (
     INDEX_STYLES,
     array_to_png_data_uri,
@@ -353,7 +359,9 @@ with st.sidebar:
     st.caption(
         "Cada análisis arma tres mapas: **NDVI**, la **foto satelital de esa fecha** y **NDMI**. "
         "La foto no lleva índice ni escala de colores. "
-        "Después puedes cambiar el NDVI por NDRE sin volver a descargar la imagen."
+        "Después puedes cambiar el NDVI por NDRE sin volver a descargar la imagen. "
+        "Las estadísticas y las hectáreas por zona se calculan para ese índice y también para el NDMI. "
+        "Bajo, medio y alto usan umbrales fijos, los mismos en cualquier cuartel."
     )
 
     # Rango de fechas por defecto: temporada reciente
@@ -366,7 +374,6 @@ with st.sidebar:
         fecha_fin = st.date_input("Fecha Fin:", value=date(2024, 3, 1))
 
     max_nubes = st.slider("Nubosidad Máxima de Escena (%):", 0, 50, 15)
-    num_zonas = st.slider("Zonas de Manejo (K-Means):", 2, 5, 3)
 
     st.divider()
 
@@ -544,15 +551,39 @@ def _pdf_filename(field_name: str, scene_datetime: str, vigor_name: str) -> str:
     return f"mapas_{safe}_{vigor_name}_{day}.pdf"
 
 
-def _vigor_bundle(index_arr, geom, num_zonas: int, index_name: str) -> dict:
-    """Estadísticas, zonas y las dos versiones de color (mapa y PDF) de un índice de vigor."""
-    style = INDEX_STYLES[index_name]
-    cluster_map, cluster_means, stats = apply_kmeans_clustering(
-        index_arr,
-        num_clusters=num_zonas,
-        smooth=True,
+def _threshold_zones(bundle: dict, index_name: str, area_ha: float | None) -> dict:
+    """Recalcula las hectáreas con umbrales fijos si el análisis guardó el índice."""
+    index_arr = bundle.get("index_arr")
+    if index_arr is None or area_ha is None:
+        return bundle
+    cluster_map, cluster_means, _stats = classify_index_zones(index_arr, index_name)
+    updated = dict(bundle)
+    updated["zonal_areas"] = zonal_areas_from_map(cluster_map, area_ha, num_clusters=3)
+    updated["cluster_means"] = cluster_means
+    updated["zone_method"] = "threshold"
+    return updated
+
+
+def _zone_caption(index_name: str) -> str:
+    low, high = ZONE_THRESHOLDS[index_name]
+    if index_name == "NDMI":
+        return (
+            f"Umbral fijo de humedad: menor que {low:.2f} es estrés, "
+            f"de {low:.2f} a {high:.2f} es intermedia y mayor que {high:.2f} es adecuada. "
+            "Una clase puede quedar en 0 ha."
+        )
+    return (
+        f"Umbral fijo de {index_name}: bajo es menor que {low:.2f}, "
+        f"medio va de {low:.2f} a {high:.2f} y alto es mayor que {high:.2f}. "
+        "Una clase puede quedar en 0 ha."
     )
-    zonal_areas = calculate_zonal_surface(cluster_map, geom, num_clusters=num_zonas)
+
+
+def _vigor_bundle(index_arr, geom, index_name: str) -> dict:
+    """Estadísticas, clases fijas y las dos versiones de color (mapa y PDF) de un índice."""
+    style = INDEX_STYLES[index_name]
+    cluster_map, cluster_means, stats = classify_index_zones(index_arr, index_name)
+    zonal_areas = calculate_zonal_surface(cluster_map, geom, num_clusters=3)
     overlay_rgba = index_to_rgba(
         index_arr,
         vmin=style["vmin"],
@@ -574,7 +605,139 @@ def _vigor_bundle(index_arr, geom, num_zonas: int, index_name: str) -> dict:
         "overlay_uri": array_to_png_data_uri(overlay_rgba),
         "index_arr": index_arr,
         "rgba": pdf_rgba,
+        "zone_method": "threshold",
     }
+
+
+def _variability_note(cv: float, noun: str) -> None:
+    if cv < 12:
+        st.success(f"🟢 **Cuartel homogéneo**: {noun} es uniforme en el cuartel.")
+    elif cv < 22:
+        st.warning(f"🟡 **Variabilidad moderada**: hay diferencias apreciables de {noun} dentro del cuartel.")
+    else:
+        st.error(f"🔴 **Alta variabilidad interna**: conviene manejar {noun} de forma diferenciada.")
+
+
+def _polygon_area_ha(res: dict) -> float | None:
+    stored = res.get("area_ha")
+    if stored is not None:
+        return float(stored)
+    geom = st.session_state.get("current_polygon")
+    if not geom:
+        return None
+    try:
+        return polygon_area_hectares(geom)
+    except Exception:
+        return None
+
+
+def _map_color_name(value: float, index_name: str) -> str:
+    """Nombre del color que ese valor tiene en la escala fija del mapa."""
+    style = INDEX_STYLES[index_name]
+    span = style["vmax"] - style["vmin"]
+    position = (value - style["vmin"]) / span if span else 0.0
+    if index_name == "NDMI":
+        names = ("rojo", "naranjo", "amarillo", "celeste", "azul")
+    else:
+        names = ("rojo", "naranjo", "amarillo", "verde claro", "verde")
+    if position < 0.20:
+        return names[0]
+    if position < 0.40:
+        return names[1]
+    if position < 0.60:
+        return names[2]
+    if position < 0.80:
+        return names[3]
+    return names[4]
+
+
+def _render_index_stats(title: str, stats: dict, noun: str, area_ha: float | None) -> None:
+    st.subheader(title)
+    if area_ha is not None:
+        st.metric("Superficie del polígono", f"{area_ha:.2f} ha")
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Promedio", f"{stats['mean']:.4f}")
+    col2.metric("Desv. Estándar", f"{stats['stdDev']:.4f}")
+    col3.metric("Mínimo", f"{stats['min']:.4f}")
+    col4.metric("Máximo", f"{stats['max']:.4f}")
+    col5.metric("Coef. Variación (CV)", f"{stats['cv']:.1f} %")
+    _variability_note(stats["cv"], noun)
+
+
+def _histogram_color(value: float, index_name: str) -> str:
+    style = INDEX_STYLES[index_name]
+    span = style["vmax"] - style["vmin"]
+    position = (value - style["vmin"]) / span if span else 0.0
+    if index_name == "NDMI":
+        stops = ("#d73027", "#fc8d59", "#fee090", "#91bfdb", "#4575b4")
+    else:
+        stops = ("#d73027", "#f46d43", "#fee08b", "#d9ef8b", "#1a9850")
+    if position < 0.20:
+        return stops[0]
+    if position < 0.40:
+        return stops[1]
+    if position < 0.60:
+        return stops[2]
+    if position < 0.80:
+        return stops[3]
+    return stops[4]
+
+
+def _render_index_histogram(title: str, index_arr, index_name: str) -> None:
+    st.markdown(title)
+    if index_arr is None:
+        st.info("Vuelve a analizar el cuartel para ver esta distribución.")
+        return
+    valid_vals = index_arr[np.isfinite(index_arr)]
+    if len(valid_vals) == 0:
+        st.info("No hay píxeles válidos para armar el histograma.")
+        return
+    counts, bin_edges = np.histogram(valid_vals, bins=35)
+    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    value_name = "Humedad" if index_name == "NDMI" else "Vigor"
+    df_hist = pd.DataFrame({
+        value_name: bin_centers,
+        "Píxeles": counts,
+        "Color": [_histogram_color(b, index_name) for b in bin_centers],
+    })
+    chart = alt.Chart(df_hist).mark_bar().encode(
+        x=alt.X(f"{value_name}:Q", title=f"Valor del {index_name}"),
+        y=alt.Y("Píxeles:Q", title="Cantidad de píxeles"),
+        color=alt.Color("Color:N", scale=None, legend=None),
+        tooltip=[alt.Tooltip(f"{value_name}:Q", format=".3f"), alt.Tooltip("Píxeles:Q", format=",")],
+    ).properties(height=260)
+    st.altair_chart(chart, use_container_width=True)
+
+
+def _render_zone_areas(title: str, bundle: dict, labels: dict, index_name: str) -> None:
+    st.markdown(title)
+    st.caption(_zone_caption(index_name))
+    if bundle.get("zone_method") != "threshold":
+        st.info("Vuelve a analizar el cuartel para calcular estas superficies con umbrales fijos.")
+        return
+    cols_zones = st.columns(3)
+    color_emoji = {
+        "rojo": "🔴",
+        "naranjo": "🟠",
+        "amarillo": "🟡",
+        "verde claro": "🟢",
+        "verde": "🟢",
+        "celeste": "🔵",
+        "azul": "🔵",
+    }
+    for z in range(3):
+        ha = bundle["zonal_areas"].get(z, 0.0)
+        mean_v = bundle["cluster_means"].get(z)
+        base = labels.get(z, f"Zona {z}")
+        if mean_v is None:
+            label = base
+            delta = "Sin píxeles en este rango"
+        else:
+            color = _map_color_name(mean_v, index_name)
+            label = f"{color_emoji.get(color, '')} {base}"
+            delta = f"Promedio {mean_v:.3f} · en el mapa: {color}"
+        with cols_zones[z]:
+            st.metric(label=label, value=f"{ha:.2f} ha", delta=delta, delta_color="off")
 
 
 def _zoom_for_bounds(bounds, pixels: int = 500, fill: float = 1.0) -> int:
@@ -704,21 +867,6 @@ if btn_analizar:
                         ndvi_arr = compute_vegetation_index(band_arrays, index_name="NDVI")
                         ndre_arr = compute_vegetation_index(band_arrays, index_name="NDRE")
                         ndmi_arr = compute_vegetation_index(band_arrays, index_name="NDMI")
-                        ndmi_style = INDEX_STYLES["NDMI"]
-                        ndmi_overlay = index_to_rgba(
-                            ndmi_arr,
-                            vmin=ndmi_style["vmin"],
-                            vmax=ndmi_style["vmax"],
-                            colormap_name=ndmi_style["colormap"],
-                            opacity=0.92,
-                        )
-                        ndmi_pdf = index_to_rgba(
-                            ndmi_arr,
-                            vmin=ndmi_style["vmin"],
-                            vmax=ndmi_style["vmax"],
-                            colormap_name=ndmi_style["colormap"],
-                            opacity=1.0,
-                        )
                         field_name = st.session_state.get("selected_field_name") or "Cuartel dibujado"
                         st.session_state.analysis_token = int(st.session_state.get("analysis_token", 0)) + 1
                         st.session_state.maps_pdf_key = None
@@ -726,17 +874,13 @@ if btn_analizar:
                             "scene_meta": meta,
                             "bounds": bounds,
                             "center": get_polygon_center(geom),
-                            "num_zonas": num_zonas,
+                            "area_ha": polygon_area_hectares(geom),
                             "field_name": field_name,
                             "vigor": {
-                                "NDVI": _vigor_bundle(ndvi_arr, geom, num_zonas, "NDVI"),
-                                "NDRE": _vigor_bundle(ndre_arr, geom, num_zonas, "NDRE"),
+                                "NDVI": _vigor_bundle(ndvi_arr, geom, "NDVI"),
+                                "NDRE": _vigor_bundle(ndre_arr, geom, "NDRE"),
                             },
-                            "ndmi": {
-                                "stats": summarize_index(ndmi_arr),
-                                "overlay_uri": array_to_png_data_uri(ndmi_overlay),
-                                "rgba": ndmi_pdf,
-                            },
+                            "ndmi": _vigor_bundle(ndmi_arr, geom, "NDMI"),
                             "scene_photo": {
                                 "uri": rgb_to_png_data_uri(photo_rgb),
                                 "rgb": photo_rgb,
@@ -781,9 +925,11 @@ if st.session_state.results:
             key="vigor_index_choice",
             help="NDVI resume el vigor general. NDRE usa el borde rojo y se satura menos cuando el follaje es denso.",
         )
-    vigor = res["vigor"][vigor_name]
+    area_ha = _polygon_area_ha(res)
+    vigor = _threshold_zones(res["vigor"][vigor_name], vigor_name, area_ha)
+    ndmi_view = _threshold_zones(res["ndmi"], "NDMI", area_ha)
     stats = vigor["stats"]
-    ndmi_mean = res["ndmi"]["stats"]["mean"]
+    ndmi_mean = ndmi_view["stats"]["mean"]
     pdf_key = (meta.get("id"), vigor_name, res.get("field_name"), token)
     if st.session_state.get("maps_pdf_key") != pdf_key:
         try:
@@ -863,74 +1009,52 @@ if st.session_state.results:
         st.info(f"NDMI promedio: **{ndmi_mean:.3f}**. {_ndmi_reading(ndmi_mean)}")
 
     # ── Tarjetas de Métricas Estadísticas ───────────────────────────────────
-    st.subheader(f"📊 Estadísticas del índice {vigor_name}")
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Promedio", f"{stats['mean']:.4f}")
-    col2.metric("Desv. Estándar", f"{stats['stdDev']:.4f}")
-    col3.metric("Mínimo", f"{stats['min']:.4f}")
-    col4.metric("Máximo", f"{stats['max']:.4f}")
-    col5.metric("Coef. Variación (CV)", f"{stats['cv']:.1f} %")
+    stat_left, stat_right = st.columns(2)
+    with stat_left:
+        _render_index_stats(f"📊 Estadísticas del {vigor_name}", stats, "el vigor", area_ha)
+    with stat_right:
+        _render_index_stats("📊 Estadísticas del NDMI", ndmi_view["stats"], "la humedad", area_ha)
 
-    cv = stats["cv"]
-    if cv < 12:
-        st.success("🟢 **Cuartel homogéneo**: el vigor es uniforme. Se puede mantener un manejo estándar.")
-    elif cv < 22:
-        st.warning("🟡 **Variabilidad moderada**: hay diferencias apreciables de vigor dentro del cuartel.")
-    else:
-        st.error("🔴 **Alta variabilidad interna**: conviene un manejo diferenciado de riego o fertilización.")
-
-    st.markdown(f"### 🚜 Superficie por zona de prescripción ({vigor_name})")
-    zone_labels = {
-        0: "🔴 Vigor bajo",
-        1: "🟡 Vigor medio",
-        2: "🟢 Vigor alto",
-        3: "🔵 Zona 4",
-        4: "🟣 Zona 5",
+    vigor_labels = {
+        0: "Vigor bajo",
+        1: "Vigor medio",
+        2: "Vigor alto",
+        3: "Zona 4",
+        4: "Zona 5",
     }
+    ndmi_labels = {
+        0: "Menor humedad",
+        1: "Humedad media",
+        2: "Mayor humedad",
+        3: "Zona 4",
+        4: "Zona 5",
+    }
+    zone_left, zone_right = st.columns(2)
+    with zone_left:
+        _render_zone_areas(
+            f"### Superficie por zona de prescripción ({vigor_name})",
+            vigor,
+            vigor_labels,
+            vigor_name,
+        )
+    with zone_right:
+        _render_zone_areas(
+            "### Superficie por zona de prescripción (NDMI)",
+            ndmi_view,
+            ndmi_labels,
+            "NDMI",
+        )
 
-    cols_zones = st.columns(res["num_zonas"])
-    for z in range(res["num_zonas"]):
-        ha = vigor["zonal_areas"].get(z, 0.0)
-        mean_v = vigor["cluster_means"].get(z, 0.0)
-        with cols_zones[z]:
-            st.metric(
-                label=zone_labels.get(z, f"Zona {z}"),
-                value=f"{ha:.2f} ha",
-                delta=f"Promedio: {mean_v:.3f}",
-                delta_color="off",
-            )
-
-    st.markdown(f"### 📈 Distribución de frecuencia del {vigor_name}")
-    valid_vals = vigor["index_arr"][np.isfinite(vigor["index_arr"])]
-    if len(valid_vals) > 0:
-        counts, bin_edges = np.histogram(valid_vals, bins=35)
-        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-        style = INDEX_STYLES[vigor_name]
-        span = style["vmax"] - style["vmin"]
-
-        def color_from_val(val, style_span=span, style_vmin=style["vmin"]):
-            position = (val - style_vmin) / style_span if style_span else 0.0
-            if position < 0.20:
-                return "#d73027"
-            if position < 0.40:
-                return "#f46d43"
-            if position < 0.60:
-                return "#fee08b"
-            if position < 0.80:
-                return "#d9ef8b"
-            return "#1a9850"
-
-        df_hist = pd.DataFrame({
-            "Vigor": bin_centers,
-            "Píxeles": counts,
-            "Color": [color_from_val(b) for b in bin_centers],
-        })
-
-        chart = alt.Chart(df_hist).mark_bar().encode(
-            x=alt.X("Vigor:Q", title=f"Valor del {vigor_name}"),
-            y=alt.Y("Píxeles:Q", title="Cantidad de píxeles"),
-            color=alt.Color("Color:N", scale=None, legend=None),
-            tooltip=[alt.Tooltip("Vigor:Q", format=".3f"), alt.Tooltip("Píxeles:Q", format=",")],
-        ).properties(height=260)
-
-        st.altair_chart(chart, use_container_width=True)
+    hist_left, hist_right = st.columns(2)
+    with hist_left:
+        _render_index_histogram(
+            f"### Distribución de frecuencia del {vigor_name}",
+            vigor.get("index_arr"),
+            vigor_name,
+        )
+    with hist_right:
+        _render_index_histogram(
+            "### Distribución de frecuencia del NDMI",
+            ndmi_view.get("index_arr"),
+            "NDMI",
+        )
