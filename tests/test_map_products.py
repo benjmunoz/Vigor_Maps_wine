@@ -7,7 +7,14 @@ import rasterio
 from rasterio.transform import from_origin
 
 from src.processing.indices import calculate_ndmi, compute_vegetation_index, summarize_index
-from src.data.stac_loader import _read_band_onto_grid, _target_grid, load_sentinel2_bands, visual_array_to_rgb
+from src.data.stac_loader import (
+    _read_band_onto_grid,
+    _spawn_reader,
+    _target_grid,
+    load_sentinel2_bands,
+    visual_array_to_rgb,
+)
+from src.net_env import proxy_url
 from src.processing.visualization import (
     build_field_maps_pdf,
     compose_map_panel,
@@ -239,6 +246,19 @@ class BandLoadGuardTest(unittest.TestCase):
         self.assertEqual(arr.shape, (height, width))
         self.assertEqual(int(arr[0, 0]), 7)
         self.assertEqual(int(arr[1, 1]), 42)
+
+    def test_proxy_prefers_https(self):
+        self.assertEqual(proxy_url({"https": "http://proxy:8080", "http": "http://otro:9"}), "http://proxy:8080")
+        self.assertEqual(proxy_url({}), "")
+
+    def test_failed_download_stays_in_this_process(self):
+        class Scene:
+            def to_dict(self):
+                return {"id": "escena-rota"}
+
+        with self.assertRaises(RuntimeError) as raised:
+            _spawn_reader({"op": "bands", "item": Scene().to_dict(), "polygon": {}, "bands": []})
+        self.assertIn("No se pudo descargar", str(raised.exception))
 
 
 if __name__ == "__main__":

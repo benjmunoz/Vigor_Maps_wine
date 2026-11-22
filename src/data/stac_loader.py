@@ -4,13 +4,22 @@ utilizando catálogos abiertos STAC (Planetary Computer / AWS Earth Search).
 100% Código Abierto, sin necesidad de Google Earth Engine ni cuentas privadas.
 """
 
+import json
 import math
 import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-# GDAL en un solo hilo. Hay que fijarlo antes de importar rasterio:
-# si abre varias descargas a la vez, en Windows cierra el proceso.
+# GDAL en un solo hilo, y con el proxy y los certificados de Windows,
+# antes de que rasterio arranque su propia capa de red.
 os.environ.setdefault("GDAL_NUM_THREADS", "1")
 os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+
+from src.net_env import configure_process_network
+
+configure_process_network()
 
 import pystac_client
 import planetary_computer
@@ -153,6 +162,67 @@ def _read_band_onto_grid(
     return dst
 
 
+def _gdal_env():
+    """Opciones de red para una lectura. No pisa un valor que no exista."""
+    options = {
+        "GDAL_NUM_THREADS": "1",
+        "GDAL_HTTP_TIMEOUT": "45",
+        "GDAL_HTTP_MAX_RETRY": "2",
+    }
+    for name in ("GDAL_HTTP_PROXY", "CURL_CA_BUNDLE"):
+        value = os.environ.get(name)
+        if value:
+            options[name] = value
+    return rasterio.Env(**options)
+
+
+def _project_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _item_payload(stac_item: Any) -> Dict[str, Any]:
+    if hasattr(stac_item, "to_dict"):
+        return stac_item.to_dict()
+    raise ValueError("La escena encontrada no se pudo preparar para la descarga.")
+
+
+def _spawn_reader(payload: Dict[str, Any]) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Corre la descarga en otro proceso para que un cierre de GDAL no tumbe la página."""
+    root = _project_root()
+    with tempfile.TemporaryDirectory(prefix="vigor_") as tmp:
+        out = str(Path(tmp) / "out.npz")
+        meta_path = str(Path(tmp) / "meta.json")
+        message = dict(payload)
+        message["out"] = out
+        message["meta"] = meta_path
+        env = os.environ.copy()
+        env["VIGOR_IN_READER"] = "1"
+        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-u", "-m", "src.data.read_worker"],
+                input=json.dumps(message, default=str).encode("utf-8"),
+                capture_output=True,
+                cwd=root,
+                env=env,
+                timeout=240,
+                creationflags=flags,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError(
+                "La descarga del satélite tardó demasiado y se detuvo. La página sigue abierta."
+            ) from err
+        if proc.returncode != 0 or not os.path.exists(meta_path):
+            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+            tail = detail[-1500:] if detail else f"el lector terminó con código {proc.returncode}"
+            raise RuntimeError("No se pudo descargar el satélite. " + tail)
+        meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+        with np.load(out) as data:
+            arrays = {key: np.array(data[key]) for key in data.files if key != "_empty"}
+        return arrays, meta
+
+
 def load_sentinel2_bands(
     stac_item: Any,
     polygon_geojson: Dict[str, Any],
@@ -183,13 +253,24 @@ def load_sentinel2_bands(
     geom = shape(polygon_geojson)
     minx, miny, maxx, maxy = geom.bounds
     dst_transform, rows, cols, bounds = _target_grid(minx, miny, maxx, maxy, resolution_deg)
+    if os.environ.get("VIGOR_IN_READER") != "1":
+        arrays, meta = _spawn_reader(
+            {
+                "op": "bands",
+                "item": _item_payload(stac_item),
+                "polygon": polygon_geojson,
+                "bands": list(bands),
+                "resolution_deg": resolution_deg,
+            }
+        )
+        return arrays, meta["bounds"], {key: value for key, value in meta.items() if key != "bounds"}
     south, west = bounds[0]
     north, east = bounds[1]
 
     # 1. Una banda por vez. Sin pool de hilos.
     band_arrays: Dict[str, np.ndarray] = {}
     assets = getattr(stac_item, "assets", {})
-    with rasterio.Env(GDAL_NUM_THREADS="1", GDAL_HTTP_TIMEOUT="60", GDAL_HTTP_MAX_RETRY="2"):
+    with _gdal_env():
         for band in bands:
             asset = assets.get(band) if hasattr(assets, "get") else None
             if asset is None:
@@ -279,6 +360,16 @@ def load_sentinel2_visual(
     del resolution_deg  # la foto se lee a su resolución original de 10 m
     if "visual" not in getattr(stac_item, "assets", {}):
         raise ValueError("Esta escena no incluye la vista satelital de la fecha.")
+    if os.environ.get("VIGOR_IN_READER") != "1":
+        arrays, meta = _spawn_reader(
+            {
+                "op": "visual",
+                "item": _item_payload(stac_item),
+                "polygon": polygon_geojson,
+                "pad_fraction": pad_fraction,
+            }
+        )
+        return arrays["rgb"], meta["bounds"]
 
     geom = shape(polygon_geojson)
     minx, miny, maxx, maxy = geom.bounds
@@ -291,7 +382,7 @@ def load_sentinel2_visual(
     west, south, east, north = minx - lon_pad, miny - lat_pad, maxx + lon_pad, maxy + lat_pad
 
     asset = planetary_computer.sign(stac_item.assets["visual"])
-    with rasterio.open(asset.href) as src:
+    with _gdal_env(), rasterio.open(asset.href) as src:
         if src.count < 3:
             raise ValueError("La vista satelital de la fecha no trae los tres colores.")
         left, bottom, right, top = transform_bounds(

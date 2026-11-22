@@ -11,6 +11,9 @@ env/
 __pycache__/
 *.py[cod]
 
+# Registro local del arranque
+logs/
+
 # Datos
 data/raw/*
 data/processed/*
