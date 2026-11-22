@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlencode
+
+import requests
 
 # GDAL en un solo hilo, y con el proxy y los certificados de Windows,
 # antes de que rasterio arranque su propia capa de red.
@@ -27,6 +30,7 @@ from shapely.geometry import shape
 import rasterio
 import rasterio.features
 from rasterio.enums import Resampling
+from rasterio.io import MemoryFile
 from rasterio.errors import RasterioIOError, WindowError
 from rasterio.transform import from_origin
 from rasterio.warp import reproject, transform_bounds
@@ -40,6 +44,13 @@ MAX_LOAD_PIXELS = 2_000_000
 _READ_NODATA = -9999.0
 
 STAC_API_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
+DATA_API_BBOX = "https://planetarycomputer.microsoft.com/api/data/v1/item/bbox"
+_READER_EXIT = {
+    3221226505: (
+        "Windows cerró la descarga del satélite (código 3221226505) "
+        "antes de escribir el motivo."
+    ),
+}
 
 def get_stac_client() -> pystac_client.Client:
     """Crea y retorna un cliente STAC autenticado con Planetary Computer (acceso público libre)."""
@@ -162,20 +173,6 @@ def _read_band_onto_grid(
     return dst
 
 
-def _gdal_env():
-    """Opciones de red para una lectura. No pisa un valor que no exista."""
-    options = {
-        "GDAL_NUM_THREADS": "1",
-        "GDAL_HTTP_TIMEOUT": "45",
-        "GDAL_HTTP_MAX_RETRY": "2",
-    }
-    for name in ("GDAL_HTTP_PROXY", "CURL_CA_BUNDLE"):
-        value = os.environ.get(name)
-        if value:
-            options[name] = value
-    return rasterio.Env(**options)
-
-
 def _project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -215,12 +212,79 @@ def _spawn_reader(payload: Dict[str, Any]) -> Tuple[Dict[str, np.ndarray], Dict[
             ) from err
         if proc.returncode != 0 or not os.path.exists(meta_path):
             detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
-            tail = detail[-1500:] if detail else f"el lector terminó con código {proc.returncode}"
+            tail = detail[-1500:] if detail else _READER_EXIT.get(
+                proc.returncode, f"el lector terminó con código {proc.returncode}"
+            )
             raise RuntimeError("No se pudo descargar el satélite. " + tail)
         meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
         with np.load(out) as data:
             arrays = {key: np.array(data[key]) for key in data.files if key != "_empty"}
         return arrays, meta
+
+
+def _collection_id(stac_item: Any) -> str:
+    return getattr(stac_item, "collection_id", None) or "sentinel-2-l2a"
+
+
+def _assets_present(stac_item: Any, bands: List[str]) -> List[str]:
+    assets = getattr(stac_item, "assets", {}) or {}
+    if not assets:
+        return list(bands)
+    return [band for band in bands if band in assets]
+
+
+def _crop_tiff_url(
+    collection: str,
+    item_id: str,
+    assets: List[str],
+    west: float,
+    south: float,
+    east: float,
+    north: float,
+    width: int,
+    height: int,
+) -> str:
+    """Arma la dirección del recorte. La baja requests, no GDAL."""
+    box = f"{west:.7f},{south:.7f},{east:.7f},{north:.7f}"
+    params = [("collection", collection), ("item", item_id)]
+    params.extend(("assets", name) for name in assets)
+    params.extend([("nodata", "0"), ("resampling", "nearest"), ("return_mask", "false")])
+    return f"{DATA_API_BBOX}/{box}/{int(width)}x{int(height)}.tif?{urlencode(params)}"
+
+
+def _download_crop(
+    collection: str,
+    item_id: str,
+    assets: List[str],
+    west: float,
+    south: float,
+    east: float,
+    north: float,
+    width: int,
+    height: int,
+) -> Tuple[np.ndarray, Any, List[List[float]]]:
+    """Baja el recorte con la red de Windows y lo abre como archivo local."""
+    if not assets:
+        raise ValueError("La escena no incluye las bandas pedidas.")
+    url = _crop_tiff_url(collection, item_id, assets, west, south, east, north, width, height)
+    verify = os.environ.get("REQUESTS_CA_BUNDLE") or True
+    try:
+        response = requests.get(url, timeout=(20, 120), verify=verify)
+    except requests.RequestException as err:
+        raise ValueError(
+            "No se pudo conectar con el servicio de imágenes. Revisa la red de la empresa."
+        ) from err
+    if response.status_code != 200 or not response.content.startswith((b"II", b"MM")):
+        raise ValueError(f"El servicio de imágenes respondió {response.status_code}.")
+    with MemoryFile(response.content) as mem:
+        with mem.open() as src:
+            data = src.read()
+            transform = src.transform
+            bounds = [
+                [float(src.bounds.bottom), float(src.bounds.left)],
+                [float(src.bounds.top), float(src.bounds.right)],
+            ]
+    return data, transform, bounds
 
 
 def load_sentinel2_bands(
@@ -266,24 +330,24 @@ def load_sentinel2_bands(
         return arrays, meta["bounds"], {key: value for key, value in meta.items() if key != "bounds"}
     south, west = bounds[0]
     north, east = bounds[1]
-
-    # 1. Una banda por vez. Sin pool de hilos.
-    band_arrays: Dict[str, np.ndarray] = {}
-    assets = getattr(stac_item, "assets", {})
-    with _gdal_env():
-        for band in bands:
-            asset = assets.get(band) if hasattr(assets, "get") else None
-            if asset is None:
-                continue
-            signed = planetary_computer.sign(asset)
-            try:
-                band_arrays[band] = _read_band_onto_grid(
-                    signed.href, west, south, east, north, dst_transform, cols, rows
-                )
-            except RasterioIOError as err:
-                raise ValueError(
-                    f"No se pudo leer la banda {band}. Revisa la conexión e inténtalo de nuevo."
-                ) from err
+    present = _assets_present(stac_item, bands)
+    data, dst_transform, bounds = _download_crop(
+        _collection_id(stac_item),
+        stac_item.id,
+        present,
+        west,
+        south,
+        east,
+        north,
+        cols,
+        rows,
+    )
+    if data.shape[0] < len(present):
+        raise ValueError("La escena no trajo todas las bandas pedidas.")
+    rows, cols = data.shape[1], data.shape[2]
+    band_arrays = {
+        name: data[index].astype(np.float32) for index, name in enumerate(present)
+    }
 
     # 2. Crear máscara vectorial para el polígono dibujado
     polygon_mask = rasterio.features.geometry_mask(
@@ -380,40 +444,22 @@ def load_sentinel2_visual(
     lon_pad = max(lon_span * pad_fraction, 0.004)
     lat_pad = max(lat_span * pad_fraction, 0.004)
     west, south, east, north = minx - lon_pad, miny - lat_pad, maxx + lon_pad, maxy + lat_pad
-
-    asset = planetary_computer.sign(stac_item.assets["visual"])
-    with _gdal_env(), rasterio.open(asset.href) as src:
-        if src.count < 3:
-            raise ValueError("La vista satelital de la fecha no trae los tres colores.")
-        left, bottom, right, top = transform_bounds(
-            "EPSG:4326", src.crs, west, south, east, north, densify_pts=21
-        )
-        window = from_bounds(left, bottom, right, top, transform=src.transform)
-        window = window.round_offsets().round_lengths()
-        window = window.intersection(Window(0, 0, src.width, src.height))
-        if window.width < 1 or window.height < 1:
-            raise ValueError("La vista satelital de esa fecha no cubre el cuartel.")
-
-        data = src.read(indexes=(1, 2, 3), window=window)
-        transform = src.window_transform(window)
-        width = int(window.width)
-        height = int(window.height)
-        x0 = transform.c
-        y0 = transform.f
-        x1 = transform.c + transform.a * width
-        y1 = transform.f + transform.e * height
-        lon0, lat0, lon1, lat1 = transform_bounds(
-            src.crs,
-            "EPSG:4326",
-            min(x0, x1),
-            min(y0, y1),
-            max(x0, x1),
-            max(y0, y1),
-            densify_pts=21,
-        )
-
-    rgb = np.moveaxis(data, 0, -1)
+    width = min(800, max(1, int(math.ceil((east - west) / 0.0001 - 1e-9))))
+    height = min(800, max(1, int(math.ceil((north - south) / 0.0001 - 1e-9))))
+    data, _transform, bounds = _download_crop(
+        _collection_id(stac_item),
+        stac_item.id,
+        ["visual"],
+        west,
+        south,
+        east,
+        north,
+        width,
+        height,
+    )
+    if data.shape[0] < 3:
+        raise ValueError("La vista satelital de la fecha no trae los tres colores.")
+    rgb = np.moveaxis(data[:3], 0, -1)
     if rgb.dtype != np.uint8:
         rgb = visual_array_to_rgb(rgb)
-    bounds = [[float(lat0), float(lon0)], [float(lat1), float(lon1)]]
     return np.ascontiguousarray(rgb), bounds

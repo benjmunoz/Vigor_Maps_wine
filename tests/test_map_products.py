@@ -8,6 +8,7 @@ from rasterio.transform import from_origin
 
 from src.processing.indices import calculate_ndmi, compute_vegetation_index, summarize_index
 from src.data.stac_loader import (
+    _crop_tiff_url,
     _read_band_onto_grid,
     _spawn_reader,
     _target_grid,
@@ -246,6 +247,15 @@ class BandLoadGuardTest(unittest.TestCase):
         self.assertEqual(arr.shape, (height, width))
         self.assertEqual(int(arr[0, 0]), 7)
         self.assertEqual(int(arr[1, 1]), 42)
+
+    def test_crop_url_asks_for_each_band(self):
+        url = _crop_tiff_url(
+            "sentinel-2-l2a", "ESCENA", ["B04", "SCL"], -70.61, -33.92, -70.60, -33.91, 100, 80
+        )
+        self.assertIn("/bbox/-70.6100000,-33.9200000,-70.6000000,-33.9100000/100x80.tif?", url)
+        self.assertIn("assets=B04", url)
+        self.assertIn("assets=SCL", url)
+        self.assertIn("return_mask=false", url)
 
     def test_proxy_prefers_https(self):
         self.assertEqual(proxy_url({"https": "http://proxy:8080", "http": "http://otro:9"}), "http://proxy:8080")
