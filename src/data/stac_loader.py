@@ -4,16 +4,31 @@ utilizando catálogos abiertos STAC (Planetary Computer / AWS Earth Search).
 100% Código Abierto, sin necesidad de Google Earth Engine ni cuentas privadas.
 """
 
+import math
+import os
+
+# GDAL en un solo hilo. Hay que fijarlo antes de importar rasterio:
+# si abre varias descargas a la vez, en Windows cierra el proceso.
+os.environ.setdefault("GDAL_NUM_THREADS", "1")
+os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+
 import pystac_client
 import planetary_computer
-import odc.stac
-from shapely.geometry import shape, Polygon, box
+from shapely.geometry import shape
 import rasterio
 import rasterio.features
+from rasterio.enums import Resampling
+from rasterio.errors import RasterioIOError, WindowError
+from rasterio.transform import from_origin
+from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import Window, from_bounds
-from rasterio.warp import transform_bounds
 import numpy as np
-from typing import Dict, Any, Tuple, Optional, List
+from typing import Dict, Any, Tuple, List
+
+# Un cuartel real cabe holgado. Un predio entero tumba el proceso por memoria
+# y el navegador solo alcanza a decir que se perdió la conexión.
+MAX_LOAD_PIXELS = 2_000_000
+_READ_NODATA = -9999.0
 
 STAC_API_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 
@@ -60,6 +75,84 @@ def search_sentinel2_scenes(
     items.sort(key=lambda it: it.datetime, reverse=True)
     return items
 
+
+def _target_grid(
+    minx: float,
+    miny: float,
+    maxx: float,
+    maxy: float,
+    resolution_deg: float,
+) -> Tuple[Any, int, int, List[List[float]]]:
+    """Arma la grilla del recorte y rechaza un área que no cabe en memoria."""
+    if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy)):
+        raise ValueError("El polígono del cuartel no es válido. Vuelve a dibujarlo.")
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("El cuartel no tiene área. Vuelve a dibujarlo.")
+    if resolution_deg <= 0:
+        raise ValueError("La resolución del recorte no es válida.")
+
+    width = max(1, int(math.ceil((maxx - minx) / resolution_deg - 1e-9)))
+    height = max(1, int(math.ceil((maxy - miny) / resolution_deg - 1e-9)))
+    if width * height > MAX_LOAD_PIXELS:
+        raise ValueError(
+            "El área marcada es demasiado grande para descargarla de una vez. "
+            "Marca solo el cuartel, no todo el predio."
+        )
+
+    transform = from_origin(minx, maxy, resolution_deg, resolution_deg)
+    south = maxy - height * resolution_deg
+    east = minx + width * resolution_deg
+    bounds = [[float(south), float(minx)], [float(maxy), float(east)]]
+    return transform, height, width, bounds
+
+
+def _read_band_onto_grid(
+    href: str,
+    west: float,
+    south: float,
+    east: float,
+    north: float,
+    dst_transform,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Lee solo la ventana del cuartel y la deja en la grilla común."""
+    with rasterio.open(href) as src:
+        if src.crs is None:
+            raise ValueError("La banda descargada no trae coordenadas.")
+        try:
+            left, bottom, right, top = transform_bounds(
+                "EPSG:4326", src.crs, west, south, east, north, densify_pts=21
+            )
+            window = from_bounds(left, bottom, right, top, transform=src.transform)
+        except (WindowError, RasterioIOError) as err:
+            raise ValueError("Esta escena no cubre el cuartel.") from err
+
+        window = window.round_offsets().round_lengths()
+        window = Window(window.col_off - 2, window.row_off - 2, window.width + 4, window.height + 4)
+        window = window.intersection(Window(0, 0, src.width, src.height))
+        if window.width < 1 or window.height < 1:
+            raise ValueError("Esta escena no cubre el cuartel.")
+
+        src_data = src.read(1, window=window)
+        src_transform = src.window_transform(window)
+        dst = np.full((height, width), _READ_NODATA, dtype=np.float32)
+        reproject(
+            source=src_data,
+            destination=dst,
+            src_transform=src_transform,
+            src_crs=src.crs,
+            src_nodata=src.nodata,
+            dst_transform=dst_transform,
+            dst_crs="EPSG:4326",
+            dst_nodata=_READ_NODATA,
+            resampling=Resampling.nearest,
+        )
+
+    dst[dst == _READ_NODATA] = np.nan
+    return dst
+
+
 def load_sentinel2_bands(
     stac_item: Any,
     polygon_geojson: Dict[str, Any],
@@ -69,15 +162,18 @@ def load_sentinel2_bands(
     """
     Descarga mediante streaming (HTTP range requests sobre Cloud-Optimized GeoTIFFs)
     ÚNICAMENTE los píxeles dentro del área de interés para las bandas solicitadas.
-    
+
+    Cada banda se lee en este mismo hilo. Varias descargas en paralelo cierran
+    el proceso en Windows y el navegador pierde la conexión con Streamlit.
+
     Aplica máscara de nubes mediante la capa SCL y enmascara píxeles fuera del polígono.
-    
+
     Args:
         stac_item: Item STAC de la escena Sentinel-2 elegida.
         polygon_geojson: Diccionario GeoJSON del polígono dibujado por el usuario.
         bands: Lista de bandas requeridas (ej: ['B8A', 'B05', 'B08', 'B04', 'B03', 'SCL']).
         resolution_deg: Resolución en grados (0.0001° equivale a ~10 metros).
-        
+
     Returns:
         Tuple:
             - band_arrays: Diccionario con arrays numpy 2D (con NaN fuera del cuartel o en nubes).
@@ -86,54 +182,50 @@ def load_sentinel2_bands(
     """
     geom = shape(polygon_geojson)
     minx, miny, maxx, maxy = geom.bounds
+    dst_transform, rows, cols, bounds = _target_grid(minx, miny, maxx, maxy, resolution_deg)
+    south, west = bounds[0]
+    north, east = bounds[1]
 
-    # Cargar bandas requeridas en EPSG:4326 usando odc.stac (lee solo el recuadro necesario)
-    ds = odc.stac.load(
-        [stac_item],
-        bands=bands,
-        bbox=[minx, miny, maxx, maxy],
-        crs="EPSG:4326",
-        resolution=resolution_deg,
-        chunks={}
-    ).compute()
+    # 1. Una banda por vez. Sin pool de hilos.
+    band_arrays: Dict[str, np.ndarray] = {}
+    assets = getattr(stac_item, "assets", {})
+    with rasterio.Env(GDAL_NUM_THREADS="1", GDAL_HTTP_TIMEOUT="60", GDAL_HTTP_MAX_RETRY="2"):
+        for band in bands:
+            asset = assets.get(band) if hasattr(assets, "get") else None
+            if asset is None:
+                continue
+            signed = planetary_computer.sign(asset)
+            try:
+                band_arrays[band] = _read_band_onto_grid(
+                    signed.href, west, south, east, north, dst_transform, cols, rows
+                )
+            except RasterioIOError as err:
+                raise ValueError(
+                    f"No se pudo leer la banda {band}. Revisa la conexión e inténtalo de nuevo."
+                ) from err
 
-    geobox = ds.odc.geobox
-    rows, cols = geobox.shape
-
-    # 1. Crear máscara vectorial para el polígono dibujado
+    # 2. Crear máscara vectorial para el polígono dibujado
     polygon_mask = rasterio.features.geometry_mask(
         [geom],
         out_shape=(rows, cols),
-        transform=geobox.transform,
+        transform=dst_transform,
         invert=True  # True para píxeles dentro del polígono
     )
 
-    # 2. Procesar capa de clasificación de escena (SCL) si está presente
+    # 3. Procesar capa de clasificación de escena (SCL) si está presente
     # Clases de SCL: 3=sombras nubes, 8=nubes med prob, 9=nubes alta prob, 10=cirros, 11=nieve
     cloud_mask = np.zeros((rows, cols), dtype=bool)
-    if "SCL" in ds:
-        scl_data = ds["SCL"].values[0]
-        # Píxeles que son nubes, sombras o nieve
-        cloud_mask = np.isin(scl_data, [3, 8, 9, 10, 11])
+    if "SCL" in band_arrays:
+        scl_data = band_arrays["SCL"]
+        finite = np.isfinite(scl_data)
+        cloud_mask[finite] = np.isin(np.rint(scl_data[finite]), [3, 8, 9, 10, 11])
 
     # Máscara válida final: dentro del polígono Y sin nubes
     valid_mask = polygon_mask & (~cloud_mask)
 
-    # 3. Extraer cada banda como float32 y aplicar NaN donde no sea válido
-    band_arrays: Dict[str, np.ndarray] = {}
-    for b in bands:
-        if b not in ds:
-            continue
-        arr = ds[b].values[0].astype(np.float32)
+    # 4. NaN fuera del cuartel o en nubes
+    for arr in band_arrays.values():
         arr[~valid_mask] = np.nan
-        band_arrays[b] = arr
-
-    # 4. Calcular bounds para Folium [[lat_min, lng_min], [lat_max, lng_max]]
-    extent = geobox.extent.boundingbox
-    bounds = [
-        [float(extent.bottom), float(extent.left)],
-        [float(extent.top), float(extent.right)]
-    ]
 
     metadata = {
         "id": stac_item.id,

@@ -1,9 +1,13 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
+import rasterio
+from rasterio.transform import from_origin
 
 from src.processing.indices import calculate_ndmi, compute_vegetation_index, summarize_index
-from src.data.stac_loader import visual_array_to_rgb
+from src.data.stac_loader import _read_band_onto_grid, _target_grid, load_sentinel2_bands, visual_array_to_rgb
 from src.processing.visualization import (
     build_field_maps_pdf,
     compose_map_panel,
@@ -180,6 +184,61 @@ class FieldMapsPdfTest(unittest.TestCase):
         self.assertTrue(ndre_pdf.startswith(b"%PDF"))
         self.assertGreater(len(ndvi_pdf), 2000)
         self.assertNotEqual(ndvi_pdf, ndre_pdf)
+
+
+class BandLoadGuardTest(unittest.TestCase):
+    def test_small_field_grid_is_about_ten_meters(self):
+        _transform, height, width, bounds = _target_grid(-70.61, -33.92, -70.59, -33.91, 0.0001)
+        self.assertEqual(height, 100)
+        self.assertEqual(width, 200)
+        self.assertAlmostEqual(bounds[0][0], -33.92, places=6)
+        self.assertAlmostEqual(bounds[1][1], -70.59, places=6)
+
+    def test_huge_area_is_rejected_before_download(self):
+        geom = {
+            "type": "Polygon",
+            "coordinates": [[
+                [-71.0, -35.0],
+                [-71.0, -33.0],
+                [-69.0, -33.0],
+                [-69.0, -35.0],
+                [-71.0, -35.0],
+            ]],
+        }
+        with self.assertRaises(ValueError) as raised:
+            load_sentinel2_bands(object(), geom, ["B04"])
+        self.assertIn("demasiado grande", str(raised.exception))
+
+    def test_read_copies_the_pixel_that_covers_the_field(self):
+        data = np.full((4, 4), 42, dtype=np.uint16)
+        data[0, 0] = 7
+        transform = from_origin(-70.61, -33.91, 0.0001, 0.0001)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "banda.tif")
+            with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=4,
+                width=4,
+                count=1,
+                dtype="uint16",
+                crs="EPSG:4326",
+                transform=transform,
+                nodata=0,
+            ) as dst:
+                dst.write(data, 1)
+            dst_transform, height, width, bounds = _target_grid(
+                -70.61, -33.9104, -70.6096, -33.91, 0.0001
+            )
+            south, west = bounds[0]
+            north, east = bounds[1]
+            arr = _read_band_onto_grid(
+                path, west, south, east, north, dst_transform, width, height
+            )
+        self.assertEqual(arr.shape, (height, width))
+        self.assertEqual(int(arr[0, 0]), 7)
+        self.assertEqual(int(arr[1, 1]), 42)
 
 
 if __name__ == "__main__":

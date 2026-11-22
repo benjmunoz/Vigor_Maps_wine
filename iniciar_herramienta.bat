@@ -17,6 +17,6 @@ echo ====================================================================
 echo.
 
 :: Ejecutar la aplicacion web con Streamlit
-"venv\Scripts\python.exe" -m streamlit run src\app.py
+"venv\Scripts\python.exe" -u -m streamlit run src\app.py
 
 pause

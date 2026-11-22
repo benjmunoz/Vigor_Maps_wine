@@ -17,9 +17,12 @@ from datetime import datetime, date, timedelta
 import warnings
 import os
 import sys
+import faulthandler
 
 # Silenciar advertencias secundarias de reproyección
 warnings.filterwarnings("ignore")
+# Si una librería nativa cierra el proceso, la causa queda en la ventana negra.
+faulthandler.enable()
 
 # Asegurar que reconozca los módulos internos
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

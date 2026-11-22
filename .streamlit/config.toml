@@ -4,3 +4,6 @@ gatherUsageStats = false
 [server]
 headless = false
 port = 8501
+# Un reinicio a mitad del análisis corta el navegador.
+fileWatcherType = "none"
+runOnSave = false
