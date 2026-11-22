@@ -90,6 +90,79 @@ def apply_kmeans_clustering(
 
     return cluster_map, cluster_means, index_stats
 
+ZONE_THRESHOLDS = {
+    "NDVI": (0.45, 0.65),
+    "NDRE": (0.25, 0.40),
+    "NDMI": (0.10, 0.25),
+}
+
+
+def classify_index_zones(
+    index_2d: np.ndarray,
+    index_name: str,
+) -> Tuple[np.ndarray, Dict[int, Optional[float]], Dict[str, float]]:
+    """
+    Parte el índice en tres clases fijas:
+      0 bajo / menor humedad, 1 medio, 2 alto / mayor humedad.
+    El límite inferior entra en la clase media y el superior también.
+    """
+    if index_name not in ZONE_THRESHOLDS:
+        raise ValueError(f"No hay umbrales definidos para {index_name}.")
+    low, high = ZONE_THRESHOLDS[index_name]
+
+    valid_mask = ~np.isnan(index_2d)
+    valid_pixels = index_2d[valid_mask]
+    if valid_pixels.size == 0:
+        raise ValueError("No hay píxeles válidos dentro del polígono para clasificar el índice.")
+
+    mean_val = float(np.mean(valid_pixels))
+    std_val = float(np.std(valid_pixels))
+    index_stats = {
+        "mean": mean_val,
+        "stdDev": std_val,
+        "min": float(np.min(valid_pixels)),
+        "max": float(np.max(valid_pixels)),
+        "cv": (std_val / mean_val * 100.0) if mean_val > 0 else 0.0,
+    }
+
+    cluster_map = np.full(index_2d.shape, np.nan, dtype=np.float32)
+    cluster_map[valid_mask & (index_2d < low)] = 0
+    cluster_map[valid_mask & (index_2d >= low) & (index_2d <= high)] = 1
+    cluster_map[valid_mask & (index_2d > high)] = 2
+
+    cluster_means: Dict[int, Optional[float]] = {}
+    for zone_id in range(3):
+        zone_pixels = index_2d[cluster_map == zone_id]
+        cluster_means[zone_id] = float(np.mean(zone_pixels)) if zone_pixels.size else None
+
+    return cluster_map, cluster_means, index_stats
+
+
+def zonal_areas_from_map(
+    cluster_map: np.ndarray,
+    total_hectares: float,
+    num_clusters: int = 3,
+) -> Dict[int, float]:
+    """Reparte la superficie del polígono según la fracción de píxeles de cada clase."""
+    valid_count = int(np.sum(~np.isnan(cluster_map)))
+    zonal_areas = {}
+    for zone_id in range(num_clusters):
+        if valid_count == 0:
+            zonal_areas[zone_id] = 0.0
+            continue
+        count = int(np.sum(cluster_map == zone_id))
+        zonal_areas[zone_id] = round(total_hectares * count / valid_count, 2)
+    return zonal_areas
+
+
+def polygon_area_hectares(polygon_geojson: Dict[str, Any]) -> float:
+    """Superficie geodésica del polígono en hectáreas (elipsoide WGS84)."""
+    geom = shape(polygon_geojson)
+    geod = Geod(ellps="WGS84")
+    area_m2, _ = geod.geometry_area_perimeter(geom)
+    return abs(area_m2) / 10000.0
+
+
 def calculate_zonal_surface(
     cluster_map: np.ndarray,
     polygon_geojson: Dict[str, Any],
@@ -107,23 +180,8 @@ def calculate_zonal_surface(
     Returns:
         Diccionario {zone_id: hectareas}
     """
-    geom = shape(polygon_geojson)
-    geod = Geod(ellps="WGS84")
-    area_m2, _ = geod.geometry_area_perimeter(geom)
-    total_hectares = abs(area_m2) / 10000.0
-
-    valid_mask = ~np.isnan(cluster_map)
-    total_valid_pixels = np.sum(valid_mask)
-    
-    zonal_areas = {}
-    if total_valid_pixels == 0:
-        for z in range(num_clusters):
-            zonal_areas[z] = 0.0
-        return zonal_areas
-
-    for z in range(num_clusters):
-        count = np.sum(cluster_map == z)
-        fraction = count / total_valid_pixels
-        zonal_areas[z] = round(total_hectares * fraction, 2)
-
-    return zonal_areas
+    return zonal_areas_from_map(
+        cluster_map,
+        polygon_area_hectares(polygon_geojson),
+        num_clusters=num_clusters,
+    )
